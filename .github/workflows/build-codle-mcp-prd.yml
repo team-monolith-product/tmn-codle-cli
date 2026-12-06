@@ -17,5 +17,3 @@ jobs:
             "valueFilePath": ["codle-mcp/aws-apne2-prd-service.yaml"]
           }
         }
-    secrets:
-      AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
