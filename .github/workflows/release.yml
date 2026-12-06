@@ -2,80 +2,92 @@ name: Release
 
 on:
   pull_request:
-    types: [closed]
+    types: [opened, reopened, synchronize, edited, closed]
     branches: [main]
+
+concurrency:
+  group: release-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 jobs:
   release:
-    if: github.event.pull_request.merged == true
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref != 'main' &&
+      (github.event.action != 'closed' || github.event.pull_request.merged)
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      pull-requests: read
     steps:
-      - name: Determine version bump
-        id: bump
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          TITLE="$PR_TITLE"
-          echo "PR title: $TITLE"
-
-          if echo "$TITLE" | grep -qE '^feat(\(.+\))?:'; then
-            echo "type=minor" >> "$GITHUB_OUTPUT"
-          elif echo "$TITLE" | grep -qE '^fix(\(.+\))?:'; then
-            echo "type=patch" >> "$GITHUB_OUTPUT"
-          elif echo "$TITLE" | grep -qE '^perf(\(.+\))?:'; then
-            echo "type=patch" >> "$GITHUB_OUTPUT"
-          else
-            echo "type=" >> "$GITHUB_OUTPUT"
-            echo "No version bump needed for this PR"
-          fi
-
-      - uses: actions/create-github-app-token@v3
-        if: steps.bump.outputs.type != ''
-        id: app-token
+      - uses: actions/checkout@v4
         with:
-          client-id: Iv23li2cfUIFIR5gL3Bp
-          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
-          permission-contents: write
+          ref: ${{ github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || github.event.pull_request.head.sha }}
+          fetch-depth: 0
 
-      - name: Checkout
-        if: steps.bump.outputs.type != ''
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.base.ref }}
-          token: ${{ steps.app-token.outputs.token }}
-
-      - name: Setup Node.js
-        if: steps.bump.outputs.type != ''
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Bump version
-        if: steps.bump.outputs.type != ''
-        id: version
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
-          NEW_VERSION=$(npm version ${{ steps.bump.outputs.type }} --no-git-tag-version)
-          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
-
-          git add package.json package-lock.json
-          git commit -m "chore: release $NEW_VERSION"
-
-      - name: Push
-        if: steps.bump.outputs.type != ''
-        run: |
-          git push origin ${{ github.event.pull_request.base.ref }}
-
-      - name: Create GitHub Release
-        if: steps.bump.outputs.type != ''
+      - name: Prepare PR version or publish merged commit
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          MERGED: ${{ github.event.pull_request.merged }}
         run: |
-          gh release create "${{ steps.version.outputs.version }}" \
-            --target ${{ github.event.pull_request.base.ref }} \
-            --title "${{ steps.version.outputs.version }}" \
-            --generate-notes
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          if [[ "$MERGED" == true ]]; then
+            base=$(git describe --first-parent --tags --abbrev=0 --match 'v[0-9]*' HEAD^)
+          else
+            base=origin/main
+          fi
+          previous=$(git show "$base:package.json" | jq -er .version)
+          [[ "$previous" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          IFS=. read -r major minor patch <<< "$previous"
+          if [[ "$PR_TITLE" =~ ^feat(\(.+\))?: ]]; then
+            version="$major.$((minor + 1)).0"
+          elif [[ "$PR_TITLE" =~ ^(fix|perf)(\(.+\))?: ]]; then
+            version="$major.$minor.$((patch + 1))"
+          else
+            [[ "$MERGED" == false ]] || exit 0
+            version=$(git show "$(git merge-base HEAD origin/main):package.json" | jq -er .version)
+          fi
+
+          [[ -f package.json && ! -L package.json && -f package-lock.json && ! -L package-lock.json ]]
+          matches_version() {
+            jq -es --arg v "$version" \
+              '.[0].version == $v and .[1].version == $v and .[1].packages[""].version == $v' \
+              package.json package-lock.json >/dev/null
+          }
+
+          if [[ "$MERGED" == true ]]; then
+            if ! matches_version; then
+              echo "::error::Expected v$version at $head. Check for a concurrent release or an unprepared PR."
+              exit 1
+            fi
+            tag="v$version"
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              [[ "$(git rev-list -1 "refs/tags/$tag")" == "$head" ]] || exit 1
+              if gh release view "$tag" >/dev/null; then exit 0; fi
+            fi
+            gh release create "$tag" --target "$head" --title "$tag" --generate-notes
+            exit 0
+          fi
+
+          if matches_version; then exit 0; fi
+          temp=$(mktemp -d)
+          cp package.json package-lock.json "$temp/"
+          (cd "$temp" && npm version "$version" --ignore-scripts --no-git-tag-version --allow-same-version)
+          cp "$temp/package.json" "$temp/package-lock.json" .
+          matches_version
+          git add -- package.json package-lock.json
+
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -e --arg sha "$head" --arg title "$PR_TITLE" --arg ref "$GITHUB_HEAD_REF" \
+              '.state == "open" and .base.ref == "main" and .head.sha == $sha and .head.ref == $ref and .title == $title'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: prepare v$version"
+          git push --force-with-lease="refs/heads/$GITHUB_HEAD_REF:$head" origin "HEAD:refs/heads/$GITHUB_HEAD_REF"
